@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22  # matches the production Dockerfile (node:22-alpine)
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            frontend/package-lock.json
+
+      - name: Data files parse (crew, satellites, ...)
+        run: |
+          find public/data -name '*.json' -print0 \
+            | xargs -0 -n1 node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))'
+          node -e '
+            const m = require("./public/data/satellites/crew.json");
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(m.updated ?? "")) throw new Error("crew.json: bad updated");
+            for (const s of ["iss", "tiangong"]) {
+              const crew = m.stations?.[s];
+              if (!Array.isArray(crew) || !crew.length) throw new Error(`crew.json: ${s} empty`);
+              for (const p of crew) if (!p.name || !p.agency || !/^\d{4}-\d{2}-\d{2}$/.test(p.since)) throw new Error(`crew.json: bad entry in ${s}`);
+            }'
+
+      - name: Server code (production install + syntax)
+        run: |
+          npm ci --omit=dev
+          for f in services/*.js release.mjs; do node --check "$f"; done
+
+      - name: Frontend install
+        working-directory: frontend
+        run: npm ci
+
+      - name: Frontend type check
+        working-directory: frontend
+        run: npx tsc --noEmit
+
+      - name: Frontend build
+        working-directory: frontend
+        run: npx vite build --outDir "$RUNNER_TEMP/dist"
